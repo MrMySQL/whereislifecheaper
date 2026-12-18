@@ -387,6 +387,20 @@ npm run scraper:run -- --concurrency=5
 npm run scraper:test -- migros
 ```
 
+### Scheduled alerts
+
+Daily Scrape and Data Freshness Check share one alert per supermarket. The
+first degraded scrape or price older than 96 hours fails the scheduled job.
+Repeated failures appear as GitHub Actions warnings until a successful scrape
+stores products for that supermarket or seven days pass. A new affected
+supermarket triggers an alert immediately, even during an ongoing incident.
+
+The workflows still check every active supermarket. A complete outage, a
+database error or an empty supermarket list always fails the job. Manual runs
+always report failures and leave the alert timer unchanged. Check the workflow
+logs and `scrape_logs` for individual results, including on runs with warnings.
+Migration 022 creates the shared `scrape_alerts` table.
+
 ### Programmatic Execution
 
 ```typescript

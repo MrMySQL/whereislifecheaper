@@ -265,13 +265,13 @@ export abstract class BaseScraper {
   /**
    * Create a new page with configured settings
    */
-  protected async createPage(): Promise<Page> {
+  protected async createPage(options: { useBrowserUserAgent?: boolean } = {}): Promise<Page> {
     if (!this.browser) {
       throw new Error('Browser not initialized. Call launchBrowser() first.');
     }
 
     const page = await this.browser.newPage({
-      userAgent: this.getUserAgent(),
+      userAgent: options.useBrowserUserAgent ? undefined : this.getUserAgent(),
       viewport: { width: 1920, height: 1080 },
     });
 

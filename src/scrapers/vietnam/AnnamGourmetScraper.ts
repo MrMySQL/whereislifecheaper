@@ -1,8 +1,8 @@
-import { BaseScraper, RequestFailure } from '../base/BaseScraper';
+import { BaseScraper, FatalScrapeError, RequestFailure } from '../base/BaseScraper';
 import { ProductData, ScraperConfig, CategoryConfig } from '../../types/scraper.types';
 import { extractQuantity } from '../../utils/normalizer';
 import { config as envConfig } from '../../config/env';
-import { describeCloudflarePage, isRetryableOpenError, openPastCloudflare } from '../../utils/cloudflare';
+import { classifyCloudflarePage, describeCloudflarePage, isRetryableOpenError, openPastCloudflare } from '../../utils/cloudflare';
 
 /**
  * The Annam website (store) whose prices are scraped: Ha Noi - Xuan Dieu.
@@ -108,10 +108,6 @@ export const annamGourmetConfig: Partial<ScraperConfig> = {
   },
   maxRetries: 3,
   concurrentPages: 1,
-  userAgents: [
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  ],
 };
 
 /** Raw product data extracted from HTML */
@@ -194,27 +190,20 @@ export class AnnamGourmetScraper extends BaseScraper {
     this.startTime = Date.now();
 
     await this.launchBrowser();
-    this.page = await this.createPage();
+    this.page = await this.createPage({ useBrowserUserAgent: true });
 
-    const entry = `${this.origin()}/?___website=${ANNAM_WEBSITE}`;
-    this.logger.info(`Opening ${entry} to select the store and establish a session...`);
-    const outcome = await this.retryOnFailure(
-      () => openPastCloudflare(this.page!, entry, envConfig.scraper.timeout),
+    const first = this.config.categories[0];
+    let entry = `${this.origin()}/`;
+    await this.retryOnFailure(
+      async () => {
+        const url = entry;
+        // On transient homepage failures, resume at the actual listing.
+        if (first) entry = `${this.origin()}/${first.url}.html`;
+        await this.openStore(url);
+      },
       'Open storefront',
       isRetryableOpenError
     );
-    this.logger.info(`Storefront open (${outcome})`);
-    await this.waitForDynamicContent();
-
-    // Without the store cookie every category would silently list another
-    // store's products and prices.
-    const cookies = await this.page.context().cookies();
-    const website = cookies.find((c) => c.name === WEBSITE_COOKIE)?.value;
-    if (website !== ANNAM_WEBSITE) {
-      throw new Error(
-        `Store selection failed: expected ${WEBSITE_COOKIE}=${ANNAM_WEBSITE}, got ${website ?? 'no cookie'}`
-      );
-    }
 
     // Dismiss cookie consent if present
     try {
@@ -228,6 +217,20 @@ export class AnnamGourmetScraper extends BaseScraper {
     }
 
     this.logger.info('Annam Gourmet scraper initialized');
+  }
+
+  private async openStore(url: string): Promise<void> {
+    const entry = `${url}?___website=${ANNAM_WEBSITE}`;
+    const outcome = await openPastCloudflare(this.page!, entry, envConfig.scraper.timeout);
+    this.logger.info(`Storefront open (${outcome})`);
+    await this.waitForDynamicContent();
+    const cookies = await this.page!.context().cookies(this.origin());
+    const website = cookies.find(c => c.name === WEBSITE_COOKIE)?.value;
+    if (website !== ANNAM_WEBSITE) {
+      throw new Error(
+        `Store selection failed: expected ${WEBSITE_COOKIE}=${ANNAM_WEBSITE}, got ${website ?? 'no cookie'}`
+      );
+    }
   }
 
   /**
@@ -352,6 +355,7 @@ export class AnnamGourmetScraper extends BaseScraper {
 
         await this.waitBetweenRequests();
       } catch (error) {
+        if (error instanceof FatalScrapeError) throw error;
         const failure = error instanceof Error ? error : new Error(String(error));
         const failedUrl = error instanceof RequestFailure ? error.url : ajaxUrl;
         categoryFailure ??= { error: failure, url: failedUrl };
@@ -389,7 +393,7 @@ export class AnnamGourmetScraper extends BaseScraper {
    * Returns the products_list HTML string, or null for an empty response.
    * HTTP failures retain their URL and status for the caller's retry/reporting.
    */
-  private async fetchAjaxPage(url: string): Promise<string | null> {
+  private async fetchAjaxPage(url: string, refreshed = false): Promise<string | null> {
     if (!this.page) return null;
 
     const result = await this.page.evaluate(async (fetchUrl: string) => {
@@ -405,6 +409,20 @@ export class AnnamGourmetScraper extends BaseScraper {
       };
     }, url);
 
+    // A fetch cannot finish a managed interstitial. Let the browser load
+    // the category normally, verify the Hanoi store and retry this page once.
+    const interstitial = classifyCloudflarePage(result.body);
+    if (interstitial?.kind === 'challenge' && !refreshed) {
+      try {
+        await this.openStore(url.split('?')[0]);
+      } catch (error) {
+        throw new FatalScrapeError(error instanceof Error ? error.message : String(error));
+      }
+      return this.fetchAjaxPage(url, true);
+    }
+    if (interstitial || result.status === 403) {
+      throw new FatalScrapeError(`Annam HTTP ${result.status}: ${interstitial?.description ?? 'access denied'}`);
+    }
     const failure = describeAjaxFailure(result);
     if (failure) {
       // Plain logger: the caller retries the page once and records it only
@@ -479,7 +497,7 @@ export class AnnamGourmetScraper extends BaseScraper {
     const products: RawProduct[] = [];
 
     // Split by product-item boundaries
-    const chunks = html.split(/class="item product product-item"/);
+    const chunks = html.split(/class="item\s+product\s+product-item\s*"/);
     // First chunk is before the first product — skip it
     for (let i = 1; i < chunks.length; i++) {
       const chunk = chunks[i];

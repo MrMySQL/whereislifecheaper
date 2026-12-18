@@ -1,4 +1,4 @@
-import { BaseScraper } from '../base/BaseScraper';
+import { BaseScraper, FatalScrapeError } from '../base/BaseScraper';
 import { ProductData, ScraperConfig, CategoryConfig } from '../../types/scraper.types';
 import { chromium } from 'playwright-extra';
 import stealth from 'puppeteer-extra-plugin-stealth';
@@ -78,10 +78,6 @@ export const woolworthsConfig: Partial<ScraperConfig> = {
   },
   maxRetries: 3,
   concurrentPages: 1,
-  userAgents: [
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  ],
 };
 
 interface WoolworthsProduct {
@@ -141,17 +137,27 @@ export class WoolworthsScraper extends BaseScraper {
 
     await this.launchStealthBrowser();
 
-    this.logger.info('Establishing Woolworths session...');
-    await this.page!.goto(`${this.config.baseUrl}/shop/browse/fruit-veg`, {
+    await this.retryOnFailure(
+      () => this.openCategory('/shop/browse/fruit-veg'),
+      'Open Woolworths storefront',
+      error => !(error instanceof FatalScrapeError)
+    );
+    this.logger.info('Woolworths AU API scraper initialized');
+  }
+
+  private async openCategory(path: string): Promise<void> {
+    const response = await this.page!.goto(`${this.config.baseUrl}${path}`, {
       waitUntil: 'domcontentloaded',
       timeout: 60000,
     });
+    if (response?.status() === 403) throw new FatalScrapeError('Woolworths storefront denied access (HTTP 403)');
+    if (response && response.status() >= 400) {
+      throw new Error(`Woolworths storefront HTTP ${response.status()}`);
+    }
     // Give Akamai bot-manager scripts time to evaluate the browser and set _abck
     await this.page!.waitForTimeout(6000);
     await this.handleCookieConsent();
     await this.page!.waitForTimeout(2000);
-
-    this.logger.info('Woolworths AU API scraper initialized');
   }
 
   private async launchStealthBrowser(): Promise<void> {
@@ -169,7 +175,6 @@ export class WoolworthsScraper extends BaseScraper {
         '--disable-blink-features=AutomationControlled',
       ],
       viewport: { width: 1920, height: 1080 },
-      userAgent: this.getUserAgent(),
       locale: 'en-AU',
       timezoneId: 'Australia/Sydney',
     });
@@ -316,7 +321,12 @@ export class WoolworthsScraper extends BaseScraper {
     // Issue the request from inside the real browser context (page.evaluate) rather
     // than via Playwright's APIRequestContext: the latter is fingerprinted/blocked
     // by Akamai Bot Manager on woolworths.com.au and times out.
+    let refresh: 'available' | 'pending' | 'done' = 'available';
     return this.retryOnFailure(async () => {
+      if (refresh === 'pending') {
+        await this.openCategory(category.url);
+        refresh = 'done';
+      }
       const result = await this.page!.evaluate(
         async ({ url, body }) => {
           const res = await fetch(url, {
@@ -331,14 +341,21 @@ export class WoolworthsScraper extends BaseScraper {
         { url: this.API_URL, body }
       );
 
-      if (!result.ok) {
-        throw new Error(
-          `Woolworths API ${result.status} for ${category.name} p${pageNumber}`
-        );
+      const html = /^\s*</.test(result.body);
+      const context = `Woolworths API HTTP ${result.status}${html ? ' (HTML instead of JSON)' : ''} for ${category.name} p${pageNumber}`;
+      if (result.status === 403 || (html && /<title>\s*Access Denied/i.test(result.body))) {
+        throw new FatalScrapeError(context);
       }
-
+      if (!result.ok || html) {
+        // Retrying a stale browser session unchanged lost all 13 categories.
+        // Reopen this category once before the next bounded API attempt.
+        if (refresh === 'available' && (html || result.status === 503 || result.status === 401)) {
+          refresh = 'pending';
+        }
+        throw new Error(context);
+      }
       return JSON.parse(result.body) as WoolworthsCategoryResponse;
-    }, `fetchCategoryPage ${category.name} p${pageNumber}`);
+    }, `fetchCategoryPage ${category.name} p${pageNumber}`, error => !(error instanceof FatalScrapeError));
   }
 
   private convertApiProduct(

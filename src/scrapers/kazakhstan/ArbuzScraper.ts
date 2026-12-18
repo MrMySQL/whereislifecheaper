@@ -44,10 +44,6 @@ export const arbuzConfig: Partial<ScraperConfig> = {
   },
   maxRetries: 3,
   concurrentPages: 1,
-  userAgents: [
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  ],
 };
 
 /**
@@ -108,17 +104,23 @@ export class ArbuzScraper extends BaseScraper {
 
     // Launch browser to handle session establishment
     await this.launchBrowser();
-    this.page = await this.createPage();
+    this.page = await this.createPage({ useBrowserUserAgent: true });
 
-    // Navigate to main page to establish session and obtain auth token
+    await this.establishSession();
+    this.logger.info('Arbuz.kz API scraper initialized');
+  }
+
+  private async establishSession(): Promise<void> {
+    if (!this.page) throw new Error('Page not initialized');
     this.logger.info('Navigating to Arbuz.kz homepage to establish session...');
-    await this.page.goto(`${this.config.baseUrl}/ru/${this.CITY}`, { waitUntil: 'domcontentloaded' });
+    const response = await this.page.goto(`${this.config.baseUrl}/ru/${this.CITY}`, { waitUntil: 'domcontentloaded' });
+    if (response && response.status() >= 400) {
+      throw new Error(`Arbuz storefront HTTP ${response.status()}`);
+    }
     await this.waitForDynamicContent();
 
     // Handle any anti-bot measures
     await this.handleAntiBot();
-
-    this.logger.info(`Arbuz.kz API scraper initialized`);
   }
 
   /**
@@ -204,17 +206,25 @@ export class ArbuzScraper extends BaseScraper {
 
     const url = this.categoryPageUrl(categoryId, page, limit);
 
-    // Use Playwright's request context (includes cookies from browser)
-    const response = await this.page.request.get(url, {
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
-      },
-    });
-    if (!response.ok()) {
-      throw new Error(`HTTP ${response.status()} ${response.statusText()}`);
+    // Keep catalog requests in the same browser session as the Almaty storefront.
+    const request = () => this.page!.evaluate(async (catalogUrl: string) => {
+      const res = await fetch(catalogUrl, {
+        headers: { Accept: 'application/json', 'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8' },
+        signal: AbortSignal.timeout(30000),
+      });
+      return { status: res.status, statusText: res.statusText, data: res.ok ? await res.json() : null };
+    }, url);
+    let response = await request();
+    // Sessions can expire hundreds of pages into a run. Renew through the
+    // normal storefront once, retaining the exact category and page.
+    if (response.status === 401) {
+      await this.establishSession();
+      response = await request();
     }
-    return (await response.json()) as ArbuzApiResponse;
+    if (!response.data) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return response.data as ArbuzApiResponse;
   }
 
   private categoryPageUrl(categoryId: string, page: number, limit: number): string {

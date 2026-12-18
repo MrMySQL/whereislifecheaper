@@ -1,3 +1,4 @@
+import { shouldAlert } from '../src/services/scrapeAlerts';
 import { query, closePool } from '../src/config/database';
 
 /**
@@ -18,6 +19,7 @@ import { query, closePool } from '../src/config/database';
  */
 
 interface StalenessRow {
+  supermarket_id: string;
   country_code: string;
   supermarket: string;
   last_scraped: Date | null;
@@ -44,7 +46,7 @@ async function main(): Promise<void> {
   // success is worse than no monitor. idx_prices_mapping_scraped
   // (product_mapping_id, scraped_at DESC) serves the inner LIMIT 1 directly.
   const result = await query<StalenessRow>(
-    `SELECT c.code AS country_code,
+    `SELECT s.id::text AS supermarket_id, c.code AS country_code,
             s.name AS supermarket,
             latest.last_scraped,
             EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - latest.last_scraped)) / 3600 AS hours_stale
@@ -89,7 +91,7 @@ async function main(): Promise<void> {
       `\n❌ ${stale.length} of ${rows.length} supermarkets have no price newer than ${maxAgeHours}h.`
     );
     console.error('   The scrape pipeline is not delivering. Check the Daily Scrape workflow.');
-    process.exitCode = 1;
+    if (await shouldAlert(stale.map(r => r.supermarket_id), rows.length)) process.exitCode = 1;
     return;
   }
 
