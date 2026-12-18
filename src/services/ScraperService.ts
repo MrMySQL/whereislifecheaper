@@ -237,8 +237,8 @@ export class ScraperService {
       // a swallowed API error, a captcha, or a dead category all look like
       // this, and recording them as 'success' is what hid REWE's 0-product
       // runs for three months. Losing most of the categories is the same kind
-      // of non-success. The rules live in assessScrapeResult so that what
-      // fails the CI run and what scrape_logs records can never disagree.
+      // of non-success. The rules live in assessScrapeResult. Scheduled
+      // notification deduplication never changes the recorded health.
       const health = assessScrapeResult(result);
       const status = health.degraded ? 'partial' : 'success';
       if (health.degraded) {

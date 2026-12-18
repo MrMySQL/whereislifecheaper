@@ -69,6 +69,11 @@ describe('Annam Gourmet AJAX request errors', () => {
     expect(urls).toEqual(hasProducts ? [firstUrl, secondUrl] : [firstUrl]);
   });
 
+  it('reads Magento cards with extra whitespace in the product class list', async () => {
+    const { scraper } = fixture([productHtml.replace('product-item"', 'product-item "'), noProducts]);
+    expect(await scraper.scrapeProductList()).toMatchObject([{ name: 'Cheddar 200g' }]);
+  });
+
   it('retains the first exhausted HTTP failure and exact page URL in category reporting', async () => {
     const { scraper, urls } = fixture([503]);
 
@@ -179,5 +184,38 @@ describe('describeAjaxFailure', () => {
       body: '<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>',
     });
     expect(failure).toMatch(/Blocked by Cloudflare: HTTP 403.*challenge/);
+  });
+});
+
+describe('Annam session recovery', () => {
+  function challenge(store: string) {
+    let refreshed = false;
+    const scraper = new class extends FixtureScraper {
+      constructor() {
+        super();
+        Object.assign(this.page!, {
+          on: () => {}, off: () => {},
+          goto: async () => { refreshed = true; return { status: () => 200 }; },
+          content: async () => '<title>Cheese</title>',
+          context: () => ({ cookies: async () => [{ name: 'agm_website', value: store }] }),
+        });
+      }
+      protected async waitForDynamicContent() {}
+    }();
+    jest.spyOn(global, 'fetch').mockImplementation(async url => {
+      if (!refreshed) return new Response('<title>Just a moment...</title>', { status: 403 });
+      return new Response(JSON.stringify({ html: { products_list: url === firstUrl ? productHtml : noProducts } }));
+    });
+    return scraper;
+  }
+
+  it('resumes the same AJAX page after a transient session challenge', async () => {
+    const scraper = challenge('hn-xd');
+    expect(await scraper.scrapeProductList()).toMatchObject([{ name: 'Cheddar 200g' }]);
+    expect(scraper.getErrors()).toEqual([]);
+  });
+
+  it('stops before storing any prices if the refreshed session belongs to another store', async () => {
+    await expect(challenge('other').scrapeProductList()).rejects.toThrow(/Store selection failed/);
   });
 });

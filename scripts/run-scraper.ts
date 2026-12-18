@@ -1,3 +1,4 @@
+import { shouldAlert } from '../src/services/scrapeAlerts';
 import { ScraperService } from '../src/services/ScraperService';
 import { assessScrapeResult } from '../src/services/scrapeRunHealth';
 import { scraperLogger } from '../src/utils/logger';
@@ -81,13 +82,19 @@ async function main() {
         }
       }
 
+      if (results.length === 0) throw new Error('No active supermarkets were scraped');
       if (unhealthy.length > 0) {
-        degraded = true;
         console.error(`⚠️  ${unhealthy.length} of ${results.length} scraper(s) degraded.`);
         for (const { result: r, health } of unhealthy) {
           console.error(`   · ${r.supermarketId}: ${health.reasons.join('; ')}`);
           for (const e of r.categoryErrors ?? []) console.error(`       ${e.message}`);
         }
+        const affected = unhealthy.map(a => a.result.supermarketId);
+        if (!(await shouldAlert(affected, results.length))) {
+          // Already reported. Keep the partial/failed rows and avoid printing a success message.
+          return;
+        }
+        degraded = true;
       }
     } else {
       // Run specific scraper
